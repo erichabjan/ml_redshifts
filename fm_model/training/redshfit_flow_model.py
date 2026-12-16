@@ -1,14 +1,18 @@
 """Conditional flow-matching architecture for galaxy redshift estimation.
 
-The model has three parts:
+The model has these parts:
 
 1. ``ImageEncoder``   - a CNN over the postage stamps, ``(B, H, W, C)`` for any
    number of channels ``C``.
-2. ``CatalogEncoder`` - an MLP over the catalog features, ``(B, F)`` for any
+2. ``ProfileEncoder`` - a 1D CNN along radius over mask-aware radial profiles,
+   ``(B, R, C)`` for R rings and C per-ring quantities (radii model; see
+   ``data_preprocess/radial_profiles.py``), followed by an MLP that can also
+   take an optional ``extra`` vector of per-galaxy information.
+3. ``CatalogEncoder`` - an MLP over the catalog features, ``(B, F)`` for any
    number of features ``F``.
-3. ``VelocityHead``   - the flow-matching head. It sees the fused image+catalog
-   embedding and the flow time, and predicts the velocity of a scalar redshift
-   variable.
+4. ``VelocityHead``   - the flow-matching head. It sees the fused embedding of
+   whichever branches are used and the flow time, and predicts the velocity of
+   a scalar redshift variable.
 
 The flow runs in *standardized* redshift space, ``y = (z - z_mean) / z_std``,
 so the target sits on the same scale as the ``N(0, 1)`` base distribution.
@@ -20,6 +24,9 @@ every step of an ODE solve, rather than re-running the CNN at each step:
     variables = model.init(key, images=..., features=..., y_t=..., t=...)
 
     cond = model.apply(variables, images, features, training=False,
+                       method=RedshiftFlowModel.encode)
+    # radii model: profiles instead of images (and no catalog features)
+    cond = model.apply(variables, profiles=profiles, training=False,
                        method=RedshiftFlowModel.encode)
     v    = model.apply(variables, y_t, t, cond, training=False,
                        method=RedshiftFlowModel.velocity)
@@ -123,6 +130,96 @@ class ImageEncoder(nn.Module):
         x = nn.Dropout(self.dropout_rate, deterministic=not training)(x)
         x = nn.Dense(self.embed_dim, kernel_init=nn.initializers.xavier_uniform())(x)
         return nn.gelu(x)
+
+
+def profiles_to_radial(flat, names, n_rings: int = 12):
+    """Reshape flat profile inputs (B, n_quantities * n_rings) to (B, n_rings, n_quantities).
+
+    ``names`` are the ``profile_names`` attribute of a profiles_*.hdf5 file,
+    laid out quantity-major: every ring of one quantity, then the next
+    (``sb_u_r00 ... sb_u_r11, sb_b_r00, ...``). The ring order is checked so a
+    change in the file layout fails loudly instead of scrambling the radii.
+    Works on numpy or jax arrays. Returns the array and the quantity names.
+    """
+    names = [str(n) for n in names]
+    if len(names) % n_rings:
+        raise ValueError(f"{len(names)} profile inputs is not a multiple of {n_rings} rings")
+    quantities = [names[i].rsplit("_r", 1)[0] for i in range(0, len(names), n_rings)]
+    expected = [f"{q}_r{k:02d}" for q in quantities for k in range(n_rings)]
+    if names != expected:
+        raise ValueError("profile_names are not quantity-major with rings r00..r%02d" % (n_rings - 1))
+    x = flat.reshape(flat.shape[0], len(quantities), n_rings)
+    return x.transpose(0, 2, 1), quantities
+
+
+class ProfileEncoder(nn.Module):
+    """1D CNN along radius over radial profiles, then an MLP, giving one embedding per galaxy.
+
+    Input ``(B, R, C)``: R rings ordered from the centre outwards, C per-ring
+    quantities (for the radii model: sb u/b/g, cum u/b/g, frac, u-b, b-g).
+    Each conv stage is a stride-1 conv followed by a stride-2 conv, so 12
+    rings become 6 then 3. The result is flattened rather than pooled, so the
+    MLP knows which radius each feature came from -- a bright core and a
+    bright outskirt mean different things. An optional ``extra`` vector
+    (B, E) of per-galaxy information is concatenated before the MLP.
+    """
+
+    conv_features: Sequence[int] = (32, 64)
+    kernel_size: int = 3
+    mlp_features: Sequence[int] = (128,)
+    embed_dim: int = 128
+    dropout_rate: float = 0.15
+    ### Whole channels drop out together, as in ImageEncoder
+    spatial_dropout_rate: float = 0.1
+    use_norm: bool = True
+
+    @nn.compact
+    def __call__(
+        self,
+        x: jnp.ndarray,
+        extra: Optional[jnp.ndarray] = None,
+        training: bool = True,
+    ) -> jnp.ndarray:
+        if x.ndim != 3:
+            raise ValueError(f"profiles must be (B, rings, quantities), got shape {x.shape}")
+
+        def conv(x, feats, stride):
+            x = nn.Conv(
+                feats,
+                kernel_size=(self.kernel_size,),
+                strides=(stride,),
+                padding="SAME",
+                kernel_init=nn.initializers.xavier_uniform(),
+            )(x)
+            if self.use_norm:
+                x = nn.GroupNorm(num_groups=_groups(feats))(x)
+            return nn.gelu(x)
+
+        for feats in self.conv_features:
+            x = conv(x, feats, stride=1)
+            x = conv(x, feats, stride=2)
+            x = nn.Dropout(
+                self.spatial_dropout_rate,
+                broadcast_dims=(1,),
+                deterministic=not training,
+            )(x)
+
+        h = x.reshape(x.shape[0], -1)
+        if extra is not None:
+            if extra.ndim != 2:
+                raise ValueError(f"extra must be (B, E), got shape {extra.shape}")
+            h = jnp.concatenate([h, extra], axis=-1)
+
+        for feats in self.mlp_features:
+            h = nn.Dropout(self.dropout_rate, deterministic=not training)(h)
+            h = nn.Dense(feats, kernel_init=nn.initializers.xavier_uniform())(h)
+            if self.use_norm:
+                h = nn.LayerNorm()(h)
+            h = nn.gelu(h)
+
+        h = nn.Dropout(self.dropout_rate, deterministic=not training)(h)
+        h = nn.Dense(self.embed_dim, kernel_init=nn.initializers.xavier_uniform())(h)
+        return nn.gelu(h)
 
 
 class CatalogEncoder(nn.Module):
@@ -234,11 +331,12 @@ class VelocityHead(nn.Module):
 
 
 class RedshiftFlowModel(nn.Module):
-    """CNN + MLP encoder fused into a conditional flow-matching head.
+    """Image / profile / catalog encoders fused into a conditional flow-matching head.
 
-    The image and catalog branches are independently optional: pass ``None``
-    for either one to run an ablation with only the other. At least one must be
-    provided.
+    Every branch is optional: pass ``None`` for any of them to run without it.
+    At least one of images, profiles or features must be provided. The radii
+    model passes only ``profiles`` (and optionally ``extra``, which feeds the
+    profile branch's MLP).
 
     Attributes:
         z_mean, z_std: standardization constants for the redshift. The flow
@@ -247,6 +345,10 @@ class RedshiftFlowModel(nn.Module):
 
     ### Image branch
     cnn_features: Sequence[int] = (24, 48, 96)
+    ### Profile branch (radii model)
+    profile_conv_features: Sequence[int] = (32, 64)
+    profile_kernel_size: int = 3
+    profile_mlp_features: Sequence[int] = (128,)
     ### Catalog branch
     mlp_features: Sequence[int] = (64, 64)
     ### Fused conditioning vector. Keeping this small matters: a wide condition
@@ -272,6 +374,15 @@ class RedshiftFlowModel(nn.Module):
     def setup(self):
         self.image_encoder = ImageEncoder(
             features=self.cnn_features,
+            embed_dim=self.embed_dim,
+            dropout_rate=self.dropout_rate,
+            spatial_dropout_rate=self.spatial_dropout_rate,
+            use_norm=self.use_norm,
+        )
+        self.profile_encoder = ProfileEncoder(
+            conv_features=self.profile_conv_features,
+            kernel_size=self.profile_kernel_size,
+            mlp_features=self.profile_mlp_features,
             embed_dim=self.embed_dim,
             dropout_rate=self.dropout_rate,
             spatial_dropout_rate=self.spatial_dropout_rate,
@@ -307,18 +418,27 @@ class RedshiftFlowModel(nn.Module):
         images: Optional[jnp.ndarray] = None,
         features: Optional[jnp.ndarray] = None,
         training: bool = True,
+        profiles: Optional[jnp.ndarray] = None,
+        extra: Optional[jnp.ndarray] = None,
     ) -> jnp.ndarray:
-        """Fuse the image and catalog branches into one conditioning vector.
+        """Fuse the image, profile and catalog branches into one conditioning vector.
+
+        profiles: (B, rings, quantities), see :func:`profiles_to_radial`
+        extra:    (B, E) optional per-galaxy information for the profile MLP
 
         Returns ``(B, embed_dim)``. Run this once per batch and reuse the
-        result across ODE steps -- the CNN is the expensive part.
+        result across ODE steps -- the encoders are the expensive part.
         """
-        if images is None and features is None:
-            raise ValueError("at least one of images or features must be provided")
+        if images is None and features is None and profiles is None:
+            raise ValueError("at least one of images, profiles or features must be provided")
+        if extra is not None and profiles is None:
+            raise ValueError("extra feeds the profile branch, so profiles must be provided")
 
         parts = []
         if images is not None:
             parts.append(self.image_encoder(images, training=training))
+        if profiles is not None:
+            parts.append(self.profile_encoder(profiles, extra, training=training))
         if features is not None:
             parts.append(self.catalog_encoder(features, training=training))
 
@@ -349,11 +469,15 @@ class RedshiftFlowModel(nn.Module):
         y_t: jnp.ndarray,
         t: jnp.ndarray,
         training: bool = True,
+        profiles: Optional[jnp.ndarray] = None,
+        extra: Optional[jnp.ndarray] = None,
     ) -> jnp.ndarray:
         """Encode and predict the velocity in one pass.
 
         Convenient for ``init`` and for the training loss, where the encoder is
-        evaluated once per step anyway.
+        evaluated once per step anyway. For the radii model call
+        ``model.apply(v, None, None, y_t, t, profiles=profiles)``.
         """
-        cond = self.encode(images, features, training=training)
+        cond = self.encode(images, features, training=training,
+                           profiles=profiles, extra=extra)
         return self.velocity(y_t, t, cond, training=training)

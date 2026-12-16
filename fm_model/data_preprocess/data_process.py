@@ -14,6 +14,7 @@ extensions, and Abell1689 has a ``Z_lovoccs`` column that is NaN in every row
 (and likewise lacks the ``_im``/``_wt`` vignettes).
 """
 
+import argparse
 import os
 
 import h5py
@@ -23,9 +24,15 @@ from astropy.io import fits
 import astropy.units as u
 
 
-### Paths
-DATA_DIR = '/projects/mccleary_group/habjan.e/SuperBIT/data/'
-SAVE_DIR = '/projects/mccleary_group/habjan.e/SuperBIT/data/model_datasets/'
+### Paths (override with --data-dir / --save-dir, or the ML_REDSHIFT_DATA_DIR /
+### ML_REDSHIFT_SAVE_DIR environment variables)
+DATA_DIR = os.environ.get(
+    'ML_REDSHIFT_DATA_DIR',
+    '/home/erichabjan/research/galaxy_clusters/data/ml_redshift_data/',
+)
+SAVE_DIR = os.environ.get(
+    'ML_REDSHIFT_SAVE_DIR', os.path.join(DATA_DIR, 'model_datasets/')
+)
 
 ### Fields with LoVoCCS photo-z, used for training and validation
 TRAIN_FIELDS = ['Abell2384a', 'Abell2384b', 'Abell3571', 'Abell3827']
@@ -427,6 +434,21 @@ def summarize(path):
 
 
 if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument('--data-dir', default=DATA_DIR,
+                        help='folder holding the *_colors_mags.fits catalogs')
+    parser.add_argument('--save-dir', default=None,
+                        help='output folder (default: <data-dir>/model_datasets)')
+    args = parser.parse_args()
+
+    DATA_DIR = args.data_dir
+    if args.save_dir is not None:
+        SAVE_DIR = args.save_dir
+    elif args.data_dir != parser.get_default('data_dir'):
+        SAVE_DIR = os.path.join(DATA_DIR, 'model_datasets/')
+
+    print(f'Data dir: {DATA_DIR}')
+    print(f'Save dir: {SAVE_DIR}\n')
     os.makedirs(SAVE_DIR, exist_ok=True)
 
     print('Building train/validation from LoVoCCS fields...')
